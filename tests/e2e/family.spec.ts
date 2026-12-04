@@ -1,75 +1,188 @@
 import { test, expect } from "@playwright/test";
-test("три участника, три проигрыша и гарантированная суббота", async ({
-  browser,
+import type { Page } from "@playwright/test";
+async function login(page: Page, password: string) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await page.getByLabel("Твой семейный пароль").fill(password);
+  await page.getByRole("button", { name: "Войти в парламент" }).click();
+  await expect(
+    page.getByRole("button", { name: "Эта неделя", exact: true }),
+  ).toBeVisible();
+}
+test.beforeEach(async ({ request }) => {
+  await request.post("/__reset", { data: {} });
+});
+for (const organizer of ["dad", "mom"]) {
+  test(`${organizer}: подборка, порядок, самостоятельный выбор и история`, async ({
+    browser,
+    request,
+  }) => {
+    const contexts = await Promise.all(
+      [0, 1, 2].map(() =>
+        browser.newContext({ viewport: { width: 390, height: 844 } }),
+      ),
+    );
+    const [parent, other, kid] = await Promise.all(
+      contexts.map((c) => c.newPage()),
+    );
+    const errors: string[] = [];
+    [parent, other, kid].forEach((p) =>
+      p.on("pageerror", (e) => errors.push(e.message)),
+    );
+    await login(parent, organizer);
+    await login(other, organizer === "dad" ? "mom" : "dad");
+    await login(kid, "kid");
+    await expect(
+      kid.getByRole("button", { name: "Подготовить варианты" }),
+    ).toHaveCount(0);
+    await expect(kid.locator(".card")).toHaveCount(0);
+    await parent.getByRole("button", { name: "Подготовить варианты" }).click();
+    const send = parent.getByRole("button", { name: "Предложить дочери" });
+    await expect(send).toBeDisabled();
+    await parent
+      .getByRole("button", { name: "Добавить: Пиццерия", exact: true })
+      .click();
+    await expect(send).toBeDisabled();
+    await parent
+      .getByRole("button", { name: "Добавить: Кинотеатр", exact: true })
+      .click();
+    await parent
+      .getByRole("button", { name: "Добавить: Игровой клуб", exact: true })
+      .click();
+    await parent
+      .getByRole("button", { name: "Добавить: Океанариум", exact: true })
+      .click();
+    await expect(
+      parent.getByRole("button", {
+        name: "Добавить: Лаборатория",
+        exact: true,
+      }),
+    ).toBeDisabled();
+    await parent
+      .getByRole("button", { name: "Убрать: Океанариум", exact: true })
+      .first()
+      .click();
+    await parent
+      .getByRole("button", { name: "Убрать: Игровой клуб", exact: true })
+      .first()
+      .click();
+    await parent
+      .getByRole("button", { name: "Раньше: Кинотеатр", exact: true })
+      .click();
+    // A polling refresh must not discard the local draft.
+    await parent.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(parent.locator(".shortlist li").first()).toContainText(
+      "Кинотеатр",
+    );
+    await parent.setViewportSize({ width: 320, height: 844 });
+    expect(
+      await parent.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await parent.screenshot({
+      path: `test-results/shortlist-${organizer}.png`,
+      fullPage: true,
+    });
+    await send.click();
+    await expect(
+      parent.getByRole("heading", { name: "Теперь выбирает дочь" }),
+    ).toBeVisible();
+    await other.reload();
+    await expect(
+      other.getByRole("button", { name: "Подготовить варианты" }),
+    ).toHaveCount(0);
+    await kid.reload();
+    await expect(kid.locator(".card")).toHaveCount(2);
+    await expect(kid.locator(".card h3").first()).toHaveText("Кинотеатр");
+    for (const width of [320, 390, 768, 1440]) {
+      await kid.setViewportSize({ width, height: 900 });
+      expect(
+        await kid.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
+    }
+    await kid.setViewportSize({ width: 390, height: 844 });
+    await kid.screenshot({
+      path: `test-results/selection-${organizer}.png`,
+      fullPage: true,
+    });
+    await kid
+      .locator(".card")
+      .filter({
+        has: kid.getByRole("heading", { name: "Кинотеатр", exact: true }),
+      })
+      .click();
+    await expect(kid.getByRole("dialog")).toContainText("готовим попкорн");
+    await kid.getByRole("button", { name: "Назад", exact: true }).click();
+    await expect(kid.getByRole("dialog")).toHaveCount(0);
+    await expect(kid.locator(".card").first()).toBeFocused();
+    const stateBefore = await kid.evaluate(() =>
+      fetch("/api/state").then((r) => r.json()),
+    );
+    expect(stateBefore.state.weeks[0].status).toBe("selection");
+    await kid.locator(".card").first().click();
+    await kid.getByRole("button", { name: "Выбираю!", exact: true }).click();
+    await expect(
+      kid.getByRole("heading", { name: "У нас есть семейный план!" }),
+    ).toBeVisible();
+    await expect(
+      kid.getByRole("button", { name: "Событие состоялось" }),
+    ).toHaveCount(0);
+    await expect(
+      kid.getByRole("button", { name: "Пропустить эту неделю" }),
+    ).toHaveCount(0);
+    await parent.reload();
+    await expect(parent.locator(".winner h2")).toHaveText("Кинотеатр");
+    await expect(
+      parent.getByRole("button", { name: "Событие состоялось" }),
+    ).toBeDisabled();
+    await request.post("/__clock", { data: { now: "2026-12-05T10:00:00Z" } });
+    await parent.reload();
+    await parent.getByRole("button", { name: "Событие состоялось" }).click();
+    await parent.getByRole("button", { name: "Да, подтверждаю" }).click();
+    await expect(
+      parent.getByRole("heading", { name: "Подготовим варианты?" }),
+    ).toBeVisible();
+    await kid.reload();
+    await kid.getByRole("button", { name: "История", exact: true }).click();
+    await kid.locator(".history > button").first().click();
+    await expect(kid.getByRole("dialog")).toContainText(
+      "Кинотеатр — выбор дочери",
+    );
+    await expect(kid.getByRole("dialog")).toContainText("Пиццерия");
+    await kid.keyboard.press("Escape");
+    await expect(kid.locator(".history > button").first()).toBeFocused();
+    await kid.screenshot({
+      path: `test-results/history-${organizer}.png`,
+      fullPage: true,
+    });
+    expect(errors).toEqual([]);
+    for (const c of contexts) await c.close();
+  });
+}
+test("родитель пропускает подготовку, а дочь видит старую историю без звёзд", async ({
+  page,
   request,
 }) => {
-  const contexts = await Promise.all(
-    [0, 1, 2].map(() =>
-      browser.newContext({ viewport: { width: 390, height: 844 } }),
-    ),
-  );
-  const pages = await Promise.all(contexts.map((c) => c.newPage()));
-  for (let i = 0; i < 3; i++) {
-    await pages[i].goto("/");
-    await pages[i].getByRole("button", { name: "Войти", exact: true }).click();
-    await pages[i]
-      .getByLabel("Твой семейный пароль")
-      .fill(["dad", "mom", "kid"][i]);
-    await pages[i].getByRole("button", { name: "Войти в парламент" }).click();
-    await expect(
-      pages[i].getByRole("heading", { name: "Как проведём субботу?" }),
-    ).toBeVisible();
-  }
-  for (let week = 0; week < 3; week++) {
-    for (const [i, title] of [
-      [2, "Кинотеатр"],
-      [0, "Пиццерия"],
-      [1, "Пиццерия"],
-    ] as const) {
-      await pages[i].reload();
-      await pages[i]
-        .locator(".card")
-        .filter({
-          has: pages[i].getByRole("heading", { name: title, exact: true }),
-        })
-        .click();
-      await pages[i]
-        .getByRole("button", { name: "Хочу провести субботу так!" })
-        .click();
-    }
-    await expect(
-      pages[1].getByRole("heading", { name: "У нас есть семейный план!" }),
-    ).toBeVisible();
-    await request.post("/__clock", {
-      data: { now: `2026-11-${[13, 20, 27][week]}T21:00:00Z` },
-    });
-    await pages[0].reload();
-    await pages[0].getByRole("button", { name: "Событие состоялось" }).click();
-    await pages[0].getByRole("button", { name: "Да, подтверждаю" }).click();
-  }
-  await expect(pages[0].getByText("ЖЕЛАНИЕ ИСПОЛНЯЕТСЯ")).toBeVisible();
-  await expect(pages[0].locator(".winner h2")).toHaveText("Кинотеатр");
-  await request.post("/__clock", { data: { now: "2026-12-04T21:00:00Z" } });
-  await pages[0].reload();
-  await pages[0].getByRole("button", { name: "Событие состоялось" }).click();
-  await pages[0].getByRole("button", { name: "Да, подтверждаю" }).click();
+  await login(page, "dad");
+  await page.getByRole("button", { name: "Пропустить эту неделю" }).click();
+  await page.getByRole("button", { name: "Да, подтверждаю" }).click();
   await expect(
-    pages[0].getByRole("heading", { name: "Как проведём субботу?" }),
+    page.getByRole("heading", { name: "Эту неделю пропускаем" }),
   ).toBeVisible();
-  const state = await pages[0].evaluate(async () =>
-    fetch("/api/state").then((r) => r.json()),
+  await request.post("/__reset", { data: { legacy: true } });
+  await page.getByRole("button", { name: "Настройки", exact: true }).click();
+  await page.getByRole("button", { name: "Выйти из аккаунта" }).click();
+  await login(page, "kid");
+  await page.getByRole("button", { name: "История", exact: true }).click();
+  await page.locator(".history > button").first().click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Выбор по прежним правилам",
   );
-  expect(state.state.stars.daughter.cinema).toBeUndefined();
-  expect(
-    await pages[0].evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
-  await pages[0].screenshot({
-    path: "test-results/mobile.png",
-    fullPage: true,
-  });
-  for (const c of contexts) await c.close();
+  await expect(page.getByRole("dialog")).toContainText("Кинотеатр");
+  await expect(page.getByRole("dialog")).not.toContainText("★");
 });
 
 test("описание проекта и раскрывающийся вход на телефоне и компьютере", async ({

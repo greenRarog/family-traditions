@@ -1,30 +1,18 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import type { ParticipantId } from "../domain/catalog";
-import type { State, Voting } from "../domain/engine";
 import "./style.css";
 import { Landing } from "./Landing";
 import { ProjectFooter } from "./ProjectFooter";
-type Activity = {
-  id: string;
-  title: string;
-  emoji: string;
-  description: string;
-  shortDescription: string;
-  image: string;
-};
-type PublicVoting = Voting & { participation: ParticipantId[] };
-type Data = {
-  state: Omit<State, "votings"> & { votings: PublicVoting[] };
-  participants: {
-    id: ParticipantId;
-    name: string;
-    avatar: string;
-    color: string;
-  }[];
-  activities: Activity[];
-  today: string;
-};
+import {
+  FamilyFlow,
+  Modal,
+  Results,
+  formatDate,
+  statusLabel,
+  type Data,
+} from "./FamilyFlow";
+import type { PublicWeek } from "../domain/engine";
 class ApiError extends Error {
   constructor(
     message: string,
@@ -48,10 +36,6 @@ async function api<T>(
     throw new ApiError(value.error || "Ошибка запроса", response.status);
   return value;
 }
-const formatDate = (d: string) =>
-  new Intl.DateTimeFormat("ru", { day: "numeric", month: "long" }).format(
-    new Date(`${d}T12:00:00`),
-  );
 function App() {
   const [me, setMe] = useState<ParticipantId>();
   const [data, setData] = useState<Data>();
@@ -59,18 +43,27 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const [page, setPage] = useState("home");
-  const [selected, setSelected] = useState<Activity>();
-  const [detail, setDetail] = useState<PublicVoting>();
-  const [confirm, setConfirm] = useState<"skip" | "complete">();
+  const [detail, setDetail] = useState<PublicWeek>();
+  const latest = useRef<{ revision: number; signature: string } | undefined>(
+    undefined,
+  );
+  const [notice, setNotice] = useState("");
   const refresh = useCallback(async () => {
     try {
       const d = await api<Data>("/state");
-      setData(d);
-      setError("");
+      const week = d.state.weeks.find((w) => w.id === d.state.currentWeekId);
+      const signature = `${week?.id}:${week?.status}`;
+      if (!latest.current || d.state.revision >= latest.current.revision) {
+        if (latest.current && latest.current.signature !== signature)
+          setNotice("Семейный план изменился. Показаны актуальные данные.");
+        latest.current = { revision: d.state.revision, signature };
+        setData(d);
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         setMe(undefined);
         setData(undefined);
+        latest.current = undefined;
       } else setError("Не удалось связаться с сервером. Проверьте соединение.");
     }
   }, []);
@@ -100,17 +93,6 @@ function App() {
       window.removeEventListener("focus", focus);
     };
   }, [me, refresh]);
-  useEffect(() => {
-    const close = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setSelected(undefined);
-        setDetail(undefined);
-        setConfirm(undefined);
-      }
-    };
-    window.addEventListener("keydown", close);
-    return () => window.removeEventListener("keydown", close);
-  }, []);
   async function run(fn: () => Promise<void>) {
     setBusy(true);
     setError("");
@@ -153,65 +135,27 @@ function App() {
   if (!data)
     return <main className="loading">Загружаем семейные планы…{alert}</main>;
   const participant = data.participants.find((p) => p.id === me)!;
-  const v = data.state.votings.find((v) => v.id === data.state.currentVotingId);
+  const w = data.state.weeks.find((w) => w.id === data.state.currentWeekId);
   const activity = (id?: string) => data.activities.find((a) => a.id === id);
-  const winner = activity(v?.winnerActivityId);
-  const stars = (id: string) => (
-    <div className="stars">
-      {data.participants.map((p) => {
-        const n = data.state.stars[p.id][id]?.count || 0;
-        return (
-          <span
-            key={p.id}
-            title={`${p.name}: ${n} из 3 звёзд`}
-            aria-label={`${p.name}: ${n} из 3 звёзд`}
-          >
-            <span>{p.avatar}</span>
-            <b style={{ color: p.color }}>
-              {"★".repeat(n)}
-              <i>{"☆".repeat(3 - n)}</i>
-            </b>
-          </span>
-        );
-      })}
-    </div>
+  const history = data.state.weeks.filter(
+    (item) =>
+      item.id !== w?.id || ["completed", "skipped"].includes(item.status),
   );
-  const results = (item: PublicVoting) => (
-    <div className="results">
-      {item.resolutionType === "guaranteed" ? (
-        <p>
-          Исполняем желание:{" "}
-          {item.guaranteedParticipantIds
-            .map((id) => data.participants.find((p) => p.id === id)?.name)
-            .join(", ")}
-          . Три звезды превратились в семейный план!
-        </p>
-      ) : (
-        data.participants.map((p) => (
-          <div key={p.id}>
-            <span>
-              {p.avatar} {p.name}
-            </span>
-            <strong>
-              {item.votes[p.id]
-                ? `${activity(item.votes[p.id])?.emoji} ${activity(item.votes[p.id])?.title}`
-                : item.publishedAt
-                  ? "Без голоса"
-                  : item.participation.includes(p.id)
-                    ? "Выбор пока тайный"
-                    : "Не голосовал(а)"}
-            </strong>
-            {!!item.awardedStars[p.id] && (
-              <span className="badge">+{item.awardedStars[p.id]} ★</span>
-            )}
-          </div>
-        ))
-      )}
-      {item.resolutionType === "lottery" && (
-        <small>Победителя выбрала честная жеребьёвка</small>
-      )}
-    </div>
-  );
+  const act = async (id: string, action: string, body?: unknown) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/weeks/${id}/${action}`, "POST", body);
+      await refresh();
+      return true;
+    } catch (e) {
+      await refresh();
+      setError(e instanceof Error ? e.message : "Ошибка соединения");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <>
       <header>
@@ -232,7 +176,10 @@ function App() {
             <button
               key={id}
               className={page === id ? "active" : ""}
-              onClick={() => setPage(id)}
+              onClick={() => {
+                setPage(id);
+                setError("");
+              }}
             >
               {label}
             </button>
@@ -242,214 +189,46 @@ function App() {
           {participant.avatar} <span>{participant.name}</span>
         </div>
       </header>
-      <main className="shell">
+      <main id="family-main" tabIndex={-1} className="shell">
         {alert}
-        {page === "home" && (
-          <>
-            <section className="intro">
-              <div>
-                <div className="eyebrow">ВРЕМЯ БЫТЬ ВМЕСТЕ</div>
-                <h1>
-                  {v?.status === "open"
-                    ? "Как проведём субботу?"
-                    : v?.status === "scheduled"
-                      ? "У нас есть семейный план!"
-                      : "До новой семейной недели"}
-                </h1>
-                <p>
-                  {v?.status === "open"
-                    ? "Выбирай сердцем. Остальные узнают твой выбор, когда придёт время."
-                    : "Каждое маленькое приключение становится нашей общей историей."}
-                </p>
-              </div>
-              {v && (
-                <div className="date">
-                  <span>БЛИЖАЙШАЯ СУББОТА</span>
-                  <strong>{formatDate(v.scheduledDate)}</strong>
-                  <small>
-                    {v.scheduledDate <= data.today
-                      ? "Можно подтвердить проведение"
-                      : `Через ${Math.round((Date.parse(v.scheduledDate) - Date.parse(data.today)) / 86400000)} дн.`}
-                  </small>
-                </div>
-              )}
-            </section>
-            {v?.status === "open" && (
-              <>
-                <section className="participation">
-                  <div>
-                    <strong>Наши три голоса</strong>
-                    <p>Результат после всех голосов или в субботу</p>
-                  </div>
-                  <div className="people">
-                    {data.participants.map((p) => (
-                      <div key={p.id}>
-                        <span className="face">{p.avatar}</span>
-                        <span>
-                          {p.name}
-                          <small>
-                            {v.participation.includes(p.id)
-                              ? "✓ Голос принят"
-                              : "Пока выбирает"}
-                          </small>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  <span className="count">{v.participation.length} / 3</span>
-                </section>
-                <div className="section-heading">
-                  <h2>
-                    Идеи для нашей субботы <span>{v.activityIds.length}</span>
-                  </h2>
-                  <span>Каждый выбор имеет значение</span>
-                </div>
-                <div className="cards">
-                  {v.activityIds.map((id) => {
-                    const a = activity(id)!;
-                    const chosen = v.votes[me] === id;
-                    return (
-                      <button
-                        className={`card ${chosen ? "chosen" : ""}`}
-                        key={id}
-                        onClick={() => setSelected(a)}
-                      >
-                        <div className="picture">
-                          <img src={a.image} alt="" />
-                          {chosen && (
-                            <span className="chosen-label">✓ Твой выбор</span>
-                          )}
-                        </div>
-                        <div className="card-content">
-                          <h3>{a.title}</h3>
-                          <p>{a.shortDescription}</p>
-                          {stars(id)}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-                <aside className="star-note">
-                  <span>🌟</span>
-                  <div>
-                    <strong>У каждого желания есть своя очередь</strong>
-                    <p>
-                      Не победил? Твоё желание получает звёзды. Соберёшь три — и
-                      мы обязательно его исполним.
-                    </p>
-                  </div>
-                </aside>
-              </>
-            )}
-            {v?.status === "scheduled" && winner && (
-              <section className="winner">
-                <img src={winner.image} alt="" />
-                <div>
-                  <span className="eyebrow">
-                    {v.resolutionType === "guaranteed"
-                      ? "ЖЕЛАНИЕ ИСПОЛНЯЕТСЯ"
-                      : "ВЫБОР НАШЕЙ СЕМЬИ"}
-                  </span>
-                  <h2>{winner.title}</h2>
-                  <p>{winner.description}</p>
-                  {results(v)}
-                  <button
-                    className="primary"
-                    disabled={busy || v.scheduledDate > data.today}
-                    onClick={() => setConfirm("complete")}
-                  >
-                    ✓ Событие состоялось
-                  </button>
-                  {v.scheduledDate > data.today && (
-                    <small>
-                      Подтвердить можно с {formatDate(v.scheduledDate)}
-                    </small>
-                  )}
-                </div>
-              </section>
-            )}
-            {v && (v.status === "completed" || v.status === "skipped") && (
-              <section className="empty">
-                <span>🌿</span>
-                <h2>
-                  {v.status === "completed"
-                    ? "Ещё одно тёплое воспоминание"
-                    : "Эту неделю пропускаем"}
-                </h2>
-                <p>Новое голосование откроется в субботу.</p>
-              </section>
-            )}
-            {!!data.state.queue.length && (
-              <section className="queue">
-                <h2>Желания, которые исполнятся</h2>
-                {data.state.queue.map((q, i) => (
-                  <div key={q.activityId}>
-                    <span>{i + 1}</span> {activity(q.activityId)?.emoji}{" "}
-                    <strong>{activity(q.activityId)?.title}</strong>
-                    <small>
-                      {q.participantIds
-                        .map(
-                          (id) =>
-                            data.participants.find((p) => p.id === id)?.name,
-                        )
-                        .join(", ")}{" "}
-                      · ★★★
-                    </small>
-                  </div>
-                ))}
-              </section>
-            )}
-            {me !== "daughter" &&
-              v &&
-              ["open", "scheduled"].includes(v.status) && (
-                <button className="subtle" onClick={() => setConfirm("skip")}>
-                  Пропустить эту неделю
-                </button>
-              )}
-          </>
+        {notice && <p role="status">{notice}</p>}
+        {page === "home" && w && (
+          <FamilyFlow
+            key={`${me}:${w.id}:${w.status}`}
+            week={w}
+            data={data}
+            me={me}
+            busy={busy}
+            error={error}
+            act={act}
+          />
         )}
         {page === "history" && (
           <>
             <div className="eyebrow">НАШИ ОБЩИЕ ВОСПОМИНАНИЯ</div>
             <h1>Семейная история</h1>
             <div className="history">
-              {[...data.state.votings]
-                .reverse()
-                .filter(
-                  (x) =>
-                    x.id !== v?.id ||
-                    ["completed", "skipped"].includes(x.status),
-                )
-                .map((x) => (
-                  <button key={x.id} onClick={() => setDetail(x)}>
-                    <span className="history-emoji">
-                      {activity(x.winnerActivityId)?.emoji || "📅"}
-                    </span>
-                    <span>
-                      <strong>
-                        {activity(x.winnerActivityId)?.title ||
-                          "Семейная неделя"}
-                      </strong>
-                      <small>{formatDate(x.scheduledDate)}</small>
-                    </span>
-                    <span className="badge">
-                      {
-                        {
-                          open: "Голосуем",
-                          scheduled: "В планах",
-                          completed: "Состоялось",
-                          skipped: "Пропущено",
-                        }[x.status]
-                      }
-                    </span>
-                    <span>→</span>
-                  </button>
-                ))}
+              {[...history].reverse().map((item) => (
+                <button key={item.id} onClick={() => setDetail(item)}>
+                  <span className="history-emoji">
+                    {activity(item.winnerActivityId)?.emoji || "📅"}
+                  </span>
+                  <span>
+                    <strong>
+                      {activity(item.winnerActivityId)?.title ||
+                        "Семейная неделя"}
+                    </strong>
+                    <small>
+                      {formatDate(item.closedSaturday || item.expectedDate)}
+                    </small>
+                  </span>
+                  <span className="badge">{statusLabel[item.status]}</span>
+                </button>
+              ))}
             </div>
-            {data.state.votings.length <= 1 &&
-              !["completed", "skipped"].includes(v?.status || "") && (
-                <div className="empty">Наша история только начинается 🌱</div>
-              )}
+            {!history.length && (
+              <div className="empty">Наша история только начинается 🌱</div>
+            )}
           </>
         )}
         {page === "settings" && (
@@ -458,132 +237,61 @@ function App() {
             <h1>
               {participant.avatar} {participant.name}
             </h1>
-            <p>У каждого из нас равный голос.</p>
+            <p>Родители предлагают варианты, дочь выбирает приключение.</p>
             <button
               className="primary"
               disabled={busy}
               onClick={() =>
                 void run(async () => {
                   await api("/auth/logout", "POST");
+                  latest.current = undefined;
+                  setNotice("");
                   setData(undefined);
                   setMe(undefined);
+                  setDetail(undefined);
                   setPage("home");
                 })
               }
             >
               Выйти из аккаунта
             </button>
-            <small>Семейный парламент · версия 1.0.0</small>
+            <small>Семейный парламент · версия 2.0.0</small>
           </section>
         )}
       </main>
       <ProjectFooter />
-      {(selected || detail || confirm) && (
-        <div
-          className="overlay"
-          onClick={() => {
-            setSelected(undefined);
-            setDetail(undefined);
-            setConfirm(undefined);
-          }}
-        >
-          <section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="dialog-title"
-            className="modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              aria-label="Закрыть"
-              className="close"
-              autoFocus
-              onClick={() => {
-                setSelected(undefined);
-                setDetail(undefined);
-                setConfirm(undefined);
-              }}
-            >
-              ×
-            </button>
-            {selected && (
-              <>
-                <img src={selected.image} alt="" />
-                <h2 id="dialog-title">{selected.title}</h2>
-                <p>{selected.description}</p>
-                {stars(selected.id)}
-                <button
-                  className="primary"
-                  disabled={busy || v?.status !== "open"}
-                  onClick={() =>
-                    void run(async () => {
-                      await api(`/votings/${v?.id}/vote`, "PUT", {
-                        activityId: selected.id,
-                      });
-                      setSelected(undefined);
-                      await refresh();
-                    })
-                  }
-                >
-                  {v?.votes[me] === selected.id
-                    ? "Подтвердить мой выбор"
-                    : "Хочу провести субботу так!"}
-                </button>
-                <small>
-                  До третьего голоса или субботы выбор можно изменить.
-                </small>
-              </>
-            )}
-            {detail && (
-              <>
-                <h2 id="dialog-title">{formatDate(detail.scheduledDate)}</h2>
-                <h3>
-                  {activity(detail.winnerActivityId)?.title ||
-                    "Семейная неделя"}
-                </h3>
-                {results(detail)}
-                {detail.completedAt && (
-                  <p>
-                    Подтверждено:{" "}
-                    {new Date(detail.completedAt).toLocaleDateString("ru")}
-                  </p>
-                )}
-              </>
-            )}
-            {confirm && (
-              <>
-                <h2 id="dialog-title">
-                  {confirm === "complete"
-                    ? "Событие состоялось?"
-                    : "Пропустить эту неделю?"}
-                </h2>
-                <p>
-                  {confirm === "complete"
-                    ? "Сохраним воспоминание в истории и обнулим звёзды за это мероприятие."
-                    : "Звёзды и очередь желаний сохранятся. Вернуть эту неделю будет нельзя."}
-                </p>
-                <button
-                  className="primary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      await api(`/votings/${v?.id}/${confirm}`, "POST");
-                      setConfirm(undefined);
-                      await refresh();
-                    })
-                  }
-                >
-                  Да, подтверждаю
-                </button>
-              </>
-            )}
-            {error && (
-              <p role="alert" className="error">
-                {error}
-              </p>
-            )}
-          </section>
-        </div>
+      {detail && (
+        <Modal onClose={() => setDetail(undefined)}>
+          <h2 id="dialog-title">
+            {formatDate(detail.closedSaturday || detail.expectedDate)}
+          </h2>
+          <h3>
+            {activity(detail.winnerActivityId)?.title || "Семейная неделя"}
+          </h3>
+          {detail.winnerActivityId && (
+            <p>{activity(detail.winnerActivityId)?.description}</p>
+          )}
+          <Results
+            week={data.state.weeks.find((w) => w.id === detail.id) || detail}
+            data={data}
+          />
+          {detail.completedAt && (
+            <p>
+              Проведение подтверждено:{" "}
+              {new Date(detail.completedAt).toLocaleString("ru", {
+                timeZone: data.timezone,
+              })}
+            </p>
+          )}
+          {detail.skippedAt && (
+            <p>
+              Пропуск отмечен:{" "}
+              {new Date(detail.skippedAt).toLocaleString("ru", {
+                timeZone: data.timezone,
+              })}
+            </p>
+          )}
+        </Modal>
       )}
     </>
   );

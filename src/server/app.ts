@@ -1,28 +1,24 @@
 import express from "express";
-import {
-  createHmac,
-  randomBytes,
-  timingSafeEqual,
-  randomInt,
-} from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import {
-  activities,
   participants,
+  settings,
   participantIds,
   type ParticipantId,
 } from "../domain/catalog";
 import {
   tick,
-  vote,
+  propose,
+  choose,
   complete,
   skip,
   publicState,
-  current,
-  publicVoting,
+  publicWeek,
+  visibleActivities,
   date,
-  type Random,
+  DomainError,
 } from "../domain/engine";
 import { Storage } from "./storage";
 import { Sessions, SESSION_LIFETIME } from "./sessions";
@@ -33,15 +29,12 @@ export type Config = {
   secure: boolean;
   trustedProxy?: string;
   now?: () => string;
-  random?: Random;
 };
 export function createApp(config: Config, storage: Storage) {
   const app = express();
   app.disable("x-powered-by");
   if (config.trustedProxy) app.set("trust proxy", config.trustedProxy);
   const now = config.now || (() => new Date().toISOString());
-  const random =
-    config.random || (() => randomInt(0, 0x100000000) / 0x100000000);
   const sessions = new Sessions(
     join(dirname(config.dataPath), "sessions.json"),
   );
@@ -178,81 +171,85 @@ export function createApp(config: Config, storage: Storage) {
   app.get("/api/auth/me", (_req, res) =>
     res.json({ participantId: res.locals.p }),
   );
-  app.get("/api/activities", (_req, res) => res.json(activities));
+  app.get("/api/activities", async (_req, res, next) => {
+    try {
+      const time = now();
+      res.json(
+        await storage.transaction((s) => {
+          tick(s, time);
+          return visibleActivities(s, res.locals.p, time);
+        }),
+      );
+    } catch (e) {
+      next(e);
+    }
+  });
   app.get("/api/state", async (_req, res, next) => {
     try {
-      const result = await storage.transaction((s) => {
-        tick(s, now(), random);
-        return {
-          state: publicState(s, res.locals.p),
-          participants,
-          activities,
-          today: date(now()),
-        };
-      });
-      res.json(result);
+      const time = now();
+      res.json(
+        await storage.transaction((s) => {
+          tick(s, time);
+          return {
+            state: publicState(s, res.locals.p, time),
+            participants,
+            activities: visibleActivities(s, res.locals.p, time),
+            today: date(time),
+            timezone: settings.timezone,
+          };
+        }),
+      );
     } catch (e) {
       next(e);
     }
   });
   app.get("/api/history", async (_req, res, next) => {
     try {
+      const time = now();
       res.json(
         await storage.transaction((s) => {
-          tick(s, now(), random);
-          return s.votings.map((v) => publicVoting(v, res.locals.p));
+          tick(s, time);
+          return s.weeks.map((w) => publicWeek(w, res.locals.p, time));
         }),
       );
     } catch (e) {
       next(e);
     }
   });
-  app.post("/api/votings/:id/:action", async (req, res, next) => {
+  app.post("/api/weeks/:id/:action", async (req, res, next) => {
     try {
       const action = req.params.action;
-      if (!["complete", "skip"].includes(action)) {
+      if (!["propose", "choose", "complete", "skip"].includes(action)) {
         res.status(404).json({ error: "Действие не найдено" });
         return;
       }
-      if (action === "skip" && res.locals.p === "daughter") {
-        res
-          .status(403)
-          .json({ error: "Пропустить неделю могут только взрослые" });
+      const shape =
+        action === "propose"
+          ? z
+              .object({ activityIds: z.array(z.string()).min(2).max(4) })
+              .strict()
+          : action === "choose"
+            ? z.object({ activityId: z.string() }).strict()
+            : z.object({}).strict();
+      const body = shape.safeParse(req.body ?? {});
+      if (!body.success) {
+        res.status(400).json({ error: "Некорректные данные запроса" });
         return;
       }
+      const time = now();
       const result = await storage.transaction((s) => {
-        tick(s, now(), random);
-        if (action === "complete") complete(s, req.params.id, now());
-        else skip(s, req.params.id, now());
-        tick(s, now(), random);
-        return publicState(s, res.locals.p);
+        tick(s, time);
+        const p = res.locals.p;
+        if (action === "propose" && "activityIds" in body.data)
+          propose(s, p, req.params.id, body.data.activityIds, time);
+        else if (action === "choose" && "activityId" in body.data)
+          choose(s, p, req.params.id, body.data.activityId, time);
+        else if (action === "complete") complete(s, p, req.params.id, time);
+        else if (action === "skip") skip(s, p, req.params.id, time);
+        tick(s, time);
+        return publicState(s, p, time);
       });
       res.json(result);
-    } catch (e) {
-      next(e);
-    }
-  });
-  app.put("/api/votings/:id/vote", async (req, res, next) => {
-    try {
-      const body = z
-        .object({ activityId: z.string() })
-        .strict()
-        .safeParse(req.body);
-      if (!body.success) {
-        res.status(400).json({ error: "Укажите только activityId" });
-        return;
-      }
-      // Закрытие по календарю фиксируется независимо от отклонённого позднего голоса.
-      await storage.transaction((s) => tick(s, now(), random));
-      res.json(
-        await storage.transaction((s) => {
-          tick(s, now(), random);
-          if (current(s)?.id !== req.params.id)
-            throw new Error("Неделя уже изменилась");
-          vote(s, res.locals.p, body.data.activityId, now(), random);
-          return publicState(s, res.locals.p);
-        }),
-      );
     } catch (e) {
       next(e);
     }
@@ -275,18 +272,11 @@ export function createApp(config: Config, storage: Storage) {
         res.status(400).json({ error: "Некорректный JSON" });
         return;
       }
-      const domain = [
-        "Голосование",
-        "Этой карточки",
-        "Подтверждение",
-        "Неделя",
-        "Мероприятие",
-      ];
-      const known = domain.some((prefix) => error.message.startsWith(prefix));
-      res.status(known ? 409 : 500).json({
-        error: known
-          ? error.message
-          : "Не удалось выполнить операцию. Попробуйте ещё раз.",
+      res.status(error instanceof DomainError ? error.status : 500).json({
+        error:
+          error instanceof DomainError
+            ? error.message
+            : "Не удалось выполнить операцию. Попробуйте ещё раз.",
       });
     },
   );

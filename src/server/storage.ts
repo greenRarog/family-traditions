@@ -1,78 +1,54 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { initial, type State } from "../domain/engine";
-import { z } from "zod";
-const pid = z.enum(["father", "mother", "daughter"]);
-const activityId = z.enum([
-  "pizza",
-  "cinema",
-  "board-games",
-  "ocean",
-  "science",
-  "workshop",
-  "fort",
-  "disco",
-  "picnic",
-  "treasure",
-  "theatre",
-  "expedition",
-]);
-const stamp = z.string().datetime();
-const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-const votes = z.partialRecord(pid, activityId);
-const schema = z.object({
-  schemaVersion: z.literal(1),
-  revision: z.number().int().nonnegative(),
-  currentVotingId: z.string().optional(),
-  votings: z.array(
-    z.object({
-      id: z.string(),
-      weekDate: day,
-      scheduledDate: day,
-      status: z.enum(["open", "scheduled", "completed", "skipped"]),
-      activityIds: z.array(activityId),
-      votes,
-      winnerActivityId: activityId.optional(),
-      resolutionType: z.enum(["majority", "lottery", "guaranteed"]).optional(),
-      awardedStars: z.partialRecord(pid, z.number().int().min(0).max(2)),
-      guaranteedParticipantIds: z.array(pid),
-      createdAt: stamp,
-      resolvedAt: stamp.optional(),
-      publishedAt: stamp.optional(),
-      completedAt: stamp.optional(),
-      skippedAt: stamp.optional(),
-    }),
-  ),
-  stars: z.record(
-    pid,
-    z.record(
-      z.string(),
-      z.object({ count: z.number().int().min(1).max(3), firstEarnedAt: stamp }),
-    ),
-  ),
-  queue: z.array(
-    z.object({ activityId, participantIds: z.array(pid), queuedAt: stamp }),
-  ),
-});
+import { stateSchema } from "../domain/model";
+import { legacySchema } from "../domain/legacy";
+import { migrate } from "../domain/migrate";
 export class Storage {
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(private path: string) {}
+  constructor(
+    private path: string,
+    private now: () => string = () => new Date().toISOString(),
+  ) {}
   async init() {
     await mkdir(dirname(this.path), { recursive: true });
+    let raw: string;
     try {
-      const data = JSON.parse(await readFile(this.path, "utf8"));
-      schema.parse(data);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      raw = await readFile(this.path, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
         await this.save(initial());
-      } else
-        throw new Error(
-          "Файл состояния повреждён или несовместим. Исходный файл сохранён.",
-          { cause: error },
+        return;
+      }
+      throw e;
+    }
+    try {
+      const data = JSON.parse(raw);
+      if (data.schemaVersion === 1) {
+        legacySchema.parse(data);
+        const backup = await open(
+          `${this.path}.v1-${randomUUID()}.bak`,
+          "wx",
+          0o600,
         );
+        try {
+          await backup.writeFile(raw);
+          await backup.sync();
+        } finally {
+          await backup.close();
+        }
+        await this.save(migrate(data, this.now()));
+      } else stateSchema.parse(data);
+    } catch (error) {
+      throw new Error(
+        "Файл состояния повреждён или несовместим, либо миграция не завершена. Исходные данные сохранены.",
+        { cause: error },
+      );
     }
   }
   private async save(s: State) {
+    stateSchema.parse(s);
     const temp = `${this.path}.tmp`;
     try {
       const handle = await open(temp, "w", 0o600);
@@ -90,9 +66,9 @@ export class Storage {
   }
   transaction<T>(fn: (state: State) => T): Promise<T> {
     const operation = this.tail.then(async () => {
-      const state = schema.parse(
+      const state = stateSchema.parse(
         JSON.parse(await readFile(this.path, "utf8")),
-      ) as State;
+      );
       const before = JSON.stringify(state);
       const result = fn(state);
       if (JSON.stringify(state) !== before) {

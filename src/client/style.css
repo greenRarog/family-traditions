@@ -260,46 +260,6 @@ nav button.active {
   min-height: 58px;
   margin-bottom: 15px;
 }
-.stars {
-  border-top: 1px solid #eeeade;
-  display: flex;
-  justify-content: space-between;
-  padding-top: 12px;
-  gap: 6px;
-}
-.stars > span {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 13px;
-}
-.stars b {
-  font-size: 12px;
-  letter-spacing: -1px;
-}
-.stars i {
-  font-style: normal;
-  color: #d8d5c8;
-}
-.star-note {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  background: #f4efdf;
-  padding: 24px 30px;
-  border-radius: 20px;
-  margin: 30px 0;
-}
-.star-note > span {
-  font-size: 33px;
-}
-.star-note p {
-  font-size: 13px;
-  margin: 5px 0 0;
-}
-.star-note strong {
-  font-size: 15px;
-}
 .project-footer {
   border-top: 1px solid #e2e4d8;
   width: calc(100% - 72px);
@@ -414,21 +374,6 @@ nav button.active {
   background: #eee9d7;
   color: #8a7b49;
   font-size: 12px;
-}
-.queue {
-  margin-top: 30px;
-}
-.queue > div {
-  display: flex;
-  align-items: center;
-  gap: 15px;
-  background: #eeefdf;
-  padding: 18px;
-  border-radius: 14px;
-  margin: 10px 0;
-}
-.queue small {
-  margin-left: auto;
 }
 .empty {
   text-align: center;
@@ -679,26 +624,11 @@ nav button.active {
     font-size: 11px;
     min-height: 70px;
   }
-  .stars {
-    flex-direction: column;
-    gap: 4px;
-  }
-  .stars > span {
-    justify-content: space-between;
-    font-size: 15px;
-  }
-  .stars b {
-    font-size: 15px;
-    letter-spacing: 1px;
-  }
   .section-heading > span {
     display: none;
   }
   .section-heading h2 {
     font-size: 19px;
-  }
-  .star-note {
-    padding: 18px;
   }
   .winner > div {
     padding: 22px;
@@ -708,13 +638,6 @@ nav button.active {
   }
   .results > div {
     flex-wrap: wrap;
-  }
-  .queue > div {
-    flex-wrap: wrap;
-  }
-  .queue small {
-    margin-left: 0;
-    width: 100%;
   }
   .login {
     grid-template-columns: 1fr;
@@ -746,12 +669,6 @@ nav button.active {
   }
   .modal {
     padding: 24px;
-  }
-  .modal .stars {
-    flex-direction: row;
-  }
-  .modal .stars > span {
-    gap: 5px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -892,5 +809,81 @@ nav button.active {
   }
   .landing-how {
     padding-top: 26px;
+  }
+}
+
+/* Parent preparation and child choice share the existing card language. */
+.shortlist {
+  background: #f1eddf;
+  border-radius: 20px;
+  padding: 24px;
+  margin-bottom: 32px;
+}
+.shortlist ol {
+  padding-left: 24px;
+}
+.shortlist li {
+  padding: 8px 0;
+}
+.reorder {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.reorder button {
+  border: 1px solid #c5cbb7;
+  border-radius: 12px;
+  padding: 8px 14px;
+}
+.card-details {
+  padding: 0;
+  text-align: left;
+  width: 100%;
+  display: block;
+}
+.catalog-toggle {
+  width: 100%;
+  padding: 12px;
+  border-top: 1px solid #e8e4d7;
+  font-weight: 700;
+}
+.child-cards {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 850px;
+  margin: auto;
+}
+.child-cards .card h3 {
+  font-size: clamp(22px, 3vw, 32px);
+  margin: 0;
+}
+.offered {
+  padding-left: 22px;
+  line-height: 1.9;
+}
+dialog.modal {
+  border: 1px solid #d8dccb;
+  position: fixed;
+  max-width: min(500px, calc(100vw - 32px));
+}
+dialog.modal::backdrop {
+  background: #28352380;
+  backdrop-filter: blur(4px);
+}
+@media (max-width: 480px) {
+  .child-cards {
+    grid-template-columns: 1fr;
+  }
+  .shortlist {
+    padding: 18px;
+  }
+  .history > button {
+    gap: 10px;
+    padding: 16px 0;
+  }
+  .history .badge {
+    flex-shrink: 0;
+  }
+  .winner > div {
+    padding: 24px;
   }
 }

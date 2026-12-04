@@ -33,7 +33,6 @@ beforeEach(async () => {
     dataPath: join(dir, "state.json"),
     secure: false,
     now: () => now,
-    random: () => 0.999,
   };
   await start();
 });
@@ -62,58 +61,150 @@ async function login(password: string) {
   expect(r.status).toBe(200);
   return r.headers.get("set-cookie")!.split(";")[0];
 }
-it("защищает API, скрывает голоса, принимает конкурентные запросы и сохраняет результат", async () => {
+it("права, конкурирующие подборки и выборы, сохранение после перезапуска", async () => {
   expect((await request("/api/state")).status).toBe(401);
   const [dad, mom, kid] = await Promise.all(
     ["dad55", "mom55", "kid55"].map(login),
   );
   const state = await (await request("/api/state", dad)).json();
-  const id = state.state.currentVotingId;
+  const id = state.state.currentWeekId;
+  expect(await (await request("/api/activities", kid)).json()).toEqual([]);
   expect(
     (
-      await request(`/api/votings/${id}/vote`, dad, "PUT", {
-        activityId: "pizza",
-        participantId: "daughter",
+      await request(`/api/weeks/${id}/propose`, kid, "POST", {
+        activityIds: ["pizza", "cinema"],
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await request(`/api/weeks/${id}/propose`, dad, "POST", {
+        activityIds: ["pizza", "cinema"],
+        organizerId: "mother",
       })
     ).status,
   ).toBe(400);
-  await request(`/api/votings/${id}/vote`, kid, "PUT", {
-    activityId: "cinema",
-  });
-  const hidden = await (await request("/api/state", dad)).json();
-  expect(hidden.state.votings[0].votes).toEqual({});
-  expect(hidden.state.votings[0].participation).toEqual(["daughter"]);
-  expect((await request(`/api/votings/${id}/skip`, kid, "POST")).status).toBe(
-    403,
-  );
-  const responses = await Promise.all(
-    [dad, mom].map((cookie) =>
-      request(`/api/votings/${id}/vote`, cookie, "PUT", {
-        activityId: "pizza",
+  const offered = await Promise.all(
+    [dad, mom].map((c) =>
+      request(`/api/weeks/${id}/propose`, c, "POST", {
+        activityIds: ["cinema", "pizza"],
       }),
     ),
   );
-  expect(responses.map((r) => r.status)).toEqual([200, 200]);
-  const disk = JSON.parse(await readFile(join(dir, "state.json"), "utf8"));
-  expect(disk.votings[0].winnerActivityId).toBe("pizza");
-  expect(disk.stars.daughter.cinema.count).toBe(1);
-  const restarted = new Storage(join(dir, "state.json"));
-  await restarted.init();
-  expect(
-    await restarted.transaction((s) => s.votings[0].winnerActivityId),
-  ).toBe("pizza");
+  expect(offered.map((r) => r.status).sort()).toEqual([200, 409]);
+  const forChild = await (await request("/api/state", kid)).json();
+  expect(forChild.activities.map((a: { id: string }) => a.id).sort()).toEqual([
+    "cinema",
+    "pizza",
+  ]);
   expect(
     (
-      await fetch(base + `/api/votings/${id}/skip`, {
+      await request(`/api/weeks/${id}/choose`, dad, "POST", {
+        activityId: "cinema",
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await request(`/api/weeks/${id}/choose`, kid, "POST", {
+        activityId: "fort",
+      })
+    ).status,
+  ).toBe(400);
+  const choices = await Promise.all(
+    ["pizza", "cinema"].map((activityId) =>
+      request(`/api/weeks/${id}/choose`, kid, "POST", { activityId }),
+    ),
+  );
+  expect(choices.map((r) => r.status).sort()).toEqual([200, 409]);
+  const disk = JSON.parse(await readFile(join(dir, "state.json"), "utf8"));
+  expect(disk.weeks[0].status).toBe("scheduled");
+  expect(disk).not.toHaveProperty("stars");
+  await restart();
+  const reloaded = await (await request("/api/state", kid)).json();
+  expect(reloaded.state.weeks[0]).toMatchObject(disk.weeks[0]);
+  expect((await request(`/api/weeks/${id}/skip`, kid, "POST")).status).toBe(
+    403,
+  );
+  expect((await request(`/api/weeks/${id}/complete`, kid, "POST")).status).toBe(
+    403,
+  );
+  expect((await request(`/api/weeks/${id}/complete`, dad, "POST")).status).toBe(
+    409,
+  );
+  expect(
+    (
+      await fetch(base + `/api/weeks/${id}/skip`, {
         method: "POST",
         headers: { Cookie: dad, Origin: "https://evil.test" },
       })
     ).status,
   ).toBe(403);
   now = "2026-11-13T21:00:00Z";
+  expect((await request(`/api/weeks/${id}/complete`, mom, "POST")).status).toBe(
+    200,
+  );
+  expect((await request(`/api/weeks/${id}/complete`, dad, "POST")).status).toBe(
+    200,
+  );
   expect(
-    (await request(`/api/votings/${id}/complete`, dad, "POST")).status,
-  ).toBe(200);
+    (
+      await request(`/api/votings/${id}/vote`, kid, "PUT", {
+        activityId: "pizza",
+      })
+    ).status,
+  ).toBe(404);
+  const history = await (await request("/api/history", kid)).json();
+  expect(history[0].activityIds).toEqual(["cinema", "pizza"]);
+  expect(history[0].completedBy).toBe("mother");
+});
+it("повторное чтение создаёт один цикл; выбор и пропуск не оставляют частичного состояния", async () => {
+  const dad = await login("dad55"),
+    kid = await login("kid55");
+  const reads = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      request("/api/state", dad).then((r) => r.json()),
+    ),
+  );
+  expect(new Set(reads.map((r) => r.state.currentWeekId)).size).toBe(1);
+  const id = reads[0].state.currentWeekId;
+  await request(`/api/weeks/${id}/propose`, dad, "POST", {
+    activityIds: ["pizza", "cinema"],
+  });
+  const replies = await Promise.all([
+    request(`/api/weeks/${id}/choose`, kid, "POST", { activityId: "pizza" }),
+    request(`/api/weeks/${id}/skip`, dad, "POST"),
+  ]);
+  expect(replies[1].status).toBe(200);
+  expect([200, 409]).toContain(replies[0].status);
+  const disk = await storage.transaction((s) => s);
+  expect(disk.weeks).toHaveLength(1);
+  expect(disk.weeks[0].status).toBe("skipped");
+  expect(!!disk.weeks[0].winnerActivityId).toBe(!!disk.weeks[0].selectedAt);
+  expect(!!disk.weeks[0].selectedAt).toBe(!!disk.weeks[0].scheduledDate);
+});
+it("API отклоняет неправильные подборки без изменения состояния", async () => {
+  const dad = await login("dad55");
+  const state = await (await request("/api/state", dad)).json();
+  const id = state.state.currentWeekId;
+  for (const ids of [
+    [],
+    ["pizza"],
+    ["pizza", "pizza"],
+    ["pizza", "missing"],
+    ["pizza", "cinema", "fort", "picnic", "disco"],
+  ]) {
+    expect(
+      (
+        await request(`/api/weeks/${id}/propose`, dad, "POST", {
+          activityIds: ids,
+        })
+      ).status,
+    ).toBe(400);
+  }
+  expect((await storage.transaction((s) => s.weeks[0])).status).toBe(
+    "preparation",
+  );
 });
 it("не теряет состояние при исключении и не перезаписывает поврежденный файл", async () => {
   const before = await readFile(join(dir, "state.json"), "utf8");
@@ -130,20 +221,6 @@ it("не теряет состояние при исключении и не п�
   );
   expect(await readFile(join(dir, "state.json"), "utf8")).toBe("broken");
 });
-it("публикует пропущенные голоса только в субботу", async () => {
-  const dad = await login("dad55"),
-    mom = await login("mom55");
-  const s = await (await request("/api/state", dad)).json();
-  const id = s.state.currentVotingId;
-  await request(`/api/votings/${id}/vote`, dad, "PUT", { activityId: "pizza" });
-  await request(`/api/votings/${id}/skip`, dad, "POST");
-  let history = await (await request("/api/history", mom)).json();
-  expect(history[0].votes).toEqual({});
-  now = "2026-11-13T21:00:00Z";
-  history = await (await request("/api/history", mom)).json();
-  expect(history[0].votes).toEqual({ father: "pizza" });
-});
-
 it("сохраняет вход после перезапуска, обновляет cookie и отзывает выход навсегда", async () => {
   const response = await request("/api/auth/login", "", "POST", {
     password: "dad55",

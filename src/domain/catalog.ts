@@ -85,10 +85,9 @@ export const activities = entries.map(([id, title, emoji, description]) => ({
   emoji,
   description,
   shortDescription: description,
+  active: true,
   image: `/images/${id}.svg`,
 }));
 export const settings = {
   timezone: process.env.TZ || "Europe/Moscow",
-  cardCount: 8,
-  starThreshold: 3,
 };

@@ -2,180 +2,218 @@ import { describe, it, expect } from "vitest";
 import {
   initial,
   tick,
-  vote,
+  current,
+  propose,
+  choose,
   complete,
   skip,
-  selectCards,
+  nextSaturday,
+  expectedDate,
+  publicState,
+  visibleActivities,
 } from "../src/domain/engine";
-const friday = "2026-11-13T10:00:00Z",
-  saturday = "2026-11-13T21:00:00Z";
-const setup = () => {
+import { activities } from "../src/domain/catalog";
+import { stateSchema } from "../src/domain/model";
+const friday = "2026-12-04T10:00:00Z";
+const saturday = "2026-12-04T21:00:00Z";
+const sunday = "2026-12-05T21:00:00Z";
+function prepared() {
   const s = initial();
-  tick(s, friday, () => 0.999);
+  tick(s, friday);
   return s;
-};
-describe("семейные правила", () => {
-  it("скрывает результат до третьего голоса, начисляет звезду проигравшему", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "pizza", friday, () => 0);
-    expect(s.votings[0].status).toBe("open");
-    vote(s, "daughter", "cinema", friday, () => 0);
-    expect(s.votings[0].winnerActivityId).toBe("pizza");
-    expect(s.stars.daughter.cinema.count).toBe(1);
-    expect(() => vote(s, "daughter", "pizza", friday, () => 0)).toThrow();
+}
+function offered() {
+  const s = prepared();
+  propose(s, "mother", current(s)!.id, ["pizza", "cinema"], friday);
+  return s;
+}
+function scheduled() {
+  const s = offered();
+  choose(s, "daughter", current(s)!.id, "pizza", friday);
+  return s;
+}
+describe("родительская подборка", () => {
+  it.each(["mother", "father"] as const)(
+    "%s может предложить варианты",
+    (p) => {
+      const s = prepared();
+      const id = current(s)!.id;
+      propose(s, p, id, ["cinema", "pizza"], friday);
+      expect(current(s)).toMatchObject({
+        status: "selection",
+        organizerId: p,
+        activityIds: ["cinema", "pizza"],
+        proposedAt: friday,
+      });
+      expect(() => propose(s, p, id, ["fort", "picnic"], friday)).toThrow();
+      stateSchema.parse(s);
+    },
+  );
+  it.each([2, 3, 4])("принимает %i карточки", (n) => {
+    const s = prepared();
+    propose(
+      s,
+      "father",
+      current(s)!.id,
+      activities.slice(0, n).map((a) => a.id),
+      friday,
+    );
+    expect(current(s)!.activityIds).toHaveLength(n);
   });
-  it("при двух разных голосах проигравший получает две звезды", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "cinema", friday, () => 0);
-    tick(s, saturday, () => 0);
-    expect(s.votings[0].winnerActivityId).toBe("pizza");
-    expect(s.stars.mother.cinema.count).toBe(2);
-    tick(s, saturday, () => 0);
-    expect(s.stars.mother.cinema.count).toBe(2);
+  it.each(
+    [
+      [],
+      ["pizza"],
+      ["pizza", "pizza"],
+      ["pizza", "missing"],
+      activities.slice(0, 5).map((a) => a.id),
+    ].map((ids) => ({ ids })),
+  )("отклоняет неверную подборку $ids", ({ ids }) => {
+    const s = prepared();
+    expect(() => propose(s, "father", current(s)!.id, ids, friday)).toThrow();
   });
-  it("один голос выбирает мероприятие без звезд", () => {
-    const s = setup();
-    vote(s, "daughter", "pizza", friday, () => 0);
-    tick(s, saturday, () => 0);
-    expect(s.votings[0].winnerActivityId).toBe("pizza");
-    expect(s.stars.daughter).toEqual({});
+  it("проверяет активность при публикации, но сохраняет опубликованные варианты", () => {
+    const s = prepared();
+    const card = activities[0];
+    card.active = false;
+    try {
+      expect(() =>
+        propose(s, "father", current(s)!.id, ["pizza", "cinema"], friday),
+      ).toThrow();
+    } finally {
+      card.active = true;
+    }
+    propose(s, "father", current(s)!.id, ["pizza", "cinema"], friday);
+    card.active = false;
+    try {
+      choose(s, "daughter", current(s)!.id, "pizza", friday);
+      expect(current(s)!.status).toBe("scheduled");
+    } finally {
+      card.active = true;
+    }
   });
-  it("два одинаковых голоса не начисляют звезды", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "pizza", friday, () => 0);
-    tick(s, saturday, () => 0);
-    expect(s.stars.mother).toEqual({});
+  it("дочь не публикует, родители не выбирают, выбор только из подборки", () => {
+    const s = prepared();
+    const id = current(s)!.id;
+    expect(() =>
+      propose(s, "daughter", id, ["pizza", "cinema"], friday),
+    ).toThrow();
+    propose(s, "mother", id, ["pizza", "cinema"], friday);
+    expect(() => choose(s, "mother", id, "pizza", friday)).toThrow();
+    expect(() => choose(s, "daughter", id, "fort", friday)).toThrow();
+    choose(s, "daughter", id, "cinema", friday);
+    expect(() => choose(s, "daughter", id, "cinema", friday)).toThrow();
+    expect(() => choose(s, "daughter", id, "pizza", friday)).toThrow();
+    expect(current(s)!.winnerActivityId).toBe("cinema");
   });
-  it("без голосов пропускает неделю и открывает следующую", () => {
-    const s = setup();
-    tick(s, saturday, () => 0);
-    expect(s.votings[0].status).toBe("skipped");
-    expect(s.votings[1].scheduledDate).toBe("2026-11-21");
-  });
-  it("три звезды гарантируют следующую неделю, списание только после проведения", () => {
-    const s = setup();
-    s.stars.daughter.cinema = { count: 2, firstEarnedAt: friday };
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "pizza", friday, () => 0);
-    vote(s, "daughter", "cinema", friday, () => 0);
-    expect(s.queue[0].activityId).toBe("cinema");
-    expect(() => complete(s, s.votings[0].id, friday)).toThrow();
-    complete(s, s.votings[0].id, saturday);
-    tick(s, saturday, () => 0);
-    expect(s.votings[1].resolutionType).toBe("guaranteed");
-    expect(s.stars.daughter.cinema.count).toBe(3);
-    complete(s, s.votings[1].id, "2026-11-20T21:00:00Z");
-    expect(s.stars.daughter.cinema).toBeUndefined();
-    expect(s.queue).toEqual([]);
-  });
-  it("включает все карточки со звездами даже сверх восьми", () => {
-    const s = initial();
-    for (const id of [
+  it("дочь получает только карточки подборок и истории", () => {
+    const s = prepared();
+    expect(visibleActivities(s, "daughter", friday)).toEqual([]);
+    propose(s, "father", current(s)!.id, ["pizza", "cinema"], friday);
+    expect(visibleActivities(s, "daughter", friday).map((a) => a.id)).toEqual([
       "pizza",
       "cinema",
-      "board-games",
-      "ocean",
-      "science",
-      "workshop",
-      "fort",
-      "disco",
-      "picnic",
-    ])
-      s.stars.father[id] = { count: 1, firstEarnedAt: friday };
-    expect(selectCards(s, () => 0)).toHaveLength(9);
-  });
-  it("пропуск сохраняет голоса тайными до субботы", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    skip(s, s.votings[0].id, friday);
-    expect(s.votings[0].publishedAt).toBeUndefined();
-    tick(s, saturday, () => 0);
-    expect(s.votings[0].publishedAt).toBe(saturday);
-  });
-  it("не создает пропущенные недели, блокирует новую до проведения", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    tick(s, "2026-12-01T10:00:00Z", () => 0);
-    expect(s.votings).toHaveLength(1);
+    ]);
+    expect(visibleActivities(s, "father", friday)).toHaveLength(12);
+    expect(publicState(s, "daughter", friday)).not.toHaveProperty("stars");
   });
 });
-
-describe("инварианты и пограничные случаи", () => {
-  it("изменяет выбор до завершения и не принимает чужую карточку", () => {
-    const s = setup();
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "father", "cinema", friday, () => 0);
-    expect(s.votings[0].votes.father).toBe("cinema");
-    expect(() => vote(s, "mother", "missing", friday, () => 0)).toThrow();
+describe("календарь", () => {
+  it("в субботу назначает на сегодня с учётом часового пояса", () => {
+    expect(nextSaturday(friday)).toBe("2026-12-05");
+    expect(nextSaturday(saturday)).toBe("2026-12-05");
+    expect(nextSaturday(sunday)).toBe("2026-12-12");
+    const s = offered();
+    choose(s, "daughter", current(s)!.id, "pizza", saturday);
+    expect(current(s)!.scheduledDate).toBe("2026-12-05");
   });
-  it("при трех разных вариантах выбирает один раз и ставит две карточки в очередь", () => {
-    const s = setup();
-    s.stars.mother.cinema = { count: 2, firstEarnedAt: friday };
-    s.stars.daughter.ocean = { count: 2, firstEarnedAt: friday };
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "cinema", friday, () => 0);
-    vote(s, "daughter", "ocean", friday, () => 0);
-    expect(s.queue.map((q) => q.activityId)).toEqual(["ocean", "cinema"]);
-    const before = JSON.stringify(s);
-    tick(s, friday, () => 0.99);
-    expect(JSON.stringify(s)).toBe(before);
-  });
-  it("объединяет гарантии по одной карточке и сохраняет их при пропуске", () => {
-    const s = setup();
-    s.stars.mother.cinema = { count: 3, firstEarnedAt: friday };
-    s.queue.push({
-      activityId: "cinema",
-      participantIds: ["mother"],
-      queuedAt: friday,
+  it.each(["preparation", "selection"])(
+    "ожидание %s не имеет дедлайна",
+    (status) => {
+      const s = status === "preparation" ? prepared() : offered();
+      const id = current(s)!.id;
+      tick(s, "2027-01-03T10:00:00Z");
+      expect(s.weeks).toHaveLength(1);
+      expect(current(s)!.id).toBe(id);
+      expect(current(s)!.status).toBe(status);
+      expect(current(s)!.scheduledDate).toBeUndefined();
+      expect(expectedDate(current(s)!, "2027-01-03T10:00:00Z")).toBe(
+        "2027-01-09",
+      );
+    },
+  );
+  it("выбор после окончания субботы сохраняет подборку и назначается на следующую", () => {
+    const s = offered();
+    const id = current(s)!.id;
+    choose(s, "daughter", id, "cinema", sunday);
+    expect(current(s)).toMatchObject({
+      id,
+      activityIds: ["pizza", "cinema"],
+      scheduledDate: "2026-12-12",
     });
-    s.stars.daughter.cinema = { count: 2, firstEarnedAt: friday };
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "pizza", friday, () => 0);
-    vote(s, "daughter", "cinema", friday, () => 0);
-    expect(s.queue).toHaveLength(1);
-    expect(s.queue[0].participantIds).toEqual(["mother", "daughter"]);
-    skip(s, s.votings[0].id, friday);
-    tick(s, saturday, () => 0);
-    expect(s.votings[1].resolutionType).toBe("guaranteed");
-    skip(s, s.votings[1].id, saturday);
-    expect(s.stars.daughter.cinema.count).toBe(3);
-    expect(s.queue).toHaveLength(1);
   });
-  it("очищает звезды всех участников за проведенную карточку, повтор безопасен", () => {
-    const s = setup();
-    s.stars.father.pizza = { count: 1, firstEarnedAt: friday };
-    s.stars.mother.pizza = { count: 2, firstEarnedAt: friday };
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "pizza", friday, () => 0);
-    vote(s, "daughter", "pizza", friday, () => 0);
-    complete(s, s.votings[0].id, saturday);
-    const before = JSON.stringify(s);
-    complete(s, s.votings[0].id, saturday);
-    expect(JSON.stringify(s)).toBe(before);
-    expect(s.stars.father.pizza).toBeUndefined();
-    expect(s.stars.mother.pizza).toBeUndefined();
+  it.each(["preparation", "selection", "scheduled"])(
+    "ранний пропуск %s не даёт перевыбрать ту же субботу",
+    (status) => {
+      const s =
+        status === "preparation"
+          ? prepared()
+          : status === "selection"
+            ? offered()
+            : scheduled();
+      const id = current(s)!.id;
+      skip(s, "father", id, friday);
+      tick(s, friday);
+      expect(s.weeks).toHaveLength(1);
+      expect(current(s)!.closedSaturday).toBe("2026-12-05");
+      tick(s, saturday);
+      expect(s.weeks).toHaveLength(2);
+      propose(s, "mother", current(s)!.id, ["pizza", "cinema"], saturday);
+      choose(s, "daughter", current(s)!.id, "pizza", saturday);
+      expect(current(s)!.scheduledDate).toBe("2026-12-12");
+      expect(() => choose(s, "daughter", id, "pizza", saturday)).toThrow();
+      stateSchema.parse(s);
+    },
+  );
+  it("назначенное событие блокирует следующие недели и не переносится", () => {
+    const s = scheduled();
+    tick(s, "2027-01-03T10:00:00Z");
+    expect(s.weeks).toHaveLength(1);
+    expect(current(s)!.scheduledDate).toBe("2026-12-05");
   });
-  it("учитывает московскую полночь и сохраняет набор между обращениями", () => {
-    const s = setup();
-    const cards = [...s.votings[0].activityIds];
-    tick(s, "2026-11-13T20:59:59Z", () => 0.5);
-    expect(s.votings[0].status).toBe("open");
-    expect(s.votings[0].activityIds).toEqual(cards);
-    tick(s, "2026-11-13T21:00:00Z", () => 0.5);
-    expect(s.votings[0].status).toBe("skipped");
+  it("проведение доступно только родителям с субботы, повтор не меняет дату", () => {
+    const s = scheduled();
+    const id = current(s)!.id;
+    expect(() => complete(s, "father", id, friday)).toThrow();
+    expect(() => complete(s, "daughter", id, saturday)).toThrow();
+    expect(() => skip(s, "daughter", id, saturday)).toThrow();
+    complete(s, "father", id, "2026-12-07T10:00:00Z");
+    tick(s, "2026-12-07T10:00:00Z");
+    complete(s, "mother", id, "2026-12-08T10:00:00Z");
+    expect(s.weeks[0]).toMatchObject({
+      scheduledDate: "2026-12-05",
+      completedAt: "2026-12-07T10:00:00Z",
+      completedBy: "father",
+    });
+    expect(current(s)!.notBeforeSaturday).toBe("2026-12-12");
+    expect(() => skip(s, "father", id, sunday)).toThrow();
+    stateSchema.parse(s);
   });
-  it("не смешивает звезды участников и ограничивает начисление порогом", () => {
-    const s = setup();
-    s.stars.mother.cinema = { count: 2, firstEarnedAt: friday };
-    s.stars.father.cinema = { count: 1, firstEarnedAt: friday };
-    expect(s.queue).toHaveLength(0);
-    vote(s, "father", "pizza", friday, () => 0);
-    vote(s, "mother", "cinema", friday, () => 0);
-    tick(s, saturday, () => 0);
-    expect(s.stars.mother.cinema.count).toBe(3);
-    expect(s.queue[0].participantIds).toEqual(["mother"]);
+  it("после проведения сегодня новая подборка только на следующую субботу", () => {
+    const s = scheduled();
+    complete(s, "mother", current(s)!.id, saturday);
+    tick(s, saturday);
+    expect(current(s)!.notBeforeSaturday).toBe("2026-12-12");
+  });
+  it("повторное создание и повторный пропуск не изменяют историю", () => {
+    const s = prepared();
+    tick(s, friday);
+    expect(s.weeks).toHaveLength(1);
+    const id = current(s)!.id;
+    skip(s, "mother", id, friday);
+    tick(s, saturday);
+    skip(s, "father", id, saturday);
+    expect(s.weeks[0].skippedAt).toBe(friday);
+    expect(() => complete(s, "father", id, saturday)).toThrow();
   });
 });
